@@ -1,0 +1,80 @@
+name: khiva-taxi-dev
+
+services:
+  db:
+    image: postgis/postgis:17-3.5
+    environment:
+      POSTGRES_DB: khiva
+      POSTGRES_USER: khiva
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/start_dev.py first}
+    volumes:
+      - booking-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U khiva -d khiva"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  router:
+    profiles: [routing]
+    image: ghcr.io/project-osrm/osrm-backend:v6.0.0
+    command: ["osrm-routed", "--algorithm", "mld", "--threads", "2", "/data/khiva.osrm"]
+    volumes:
+      - type: bind
+        source: ./.routing/khiva-261120-osrm-6.0.0
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5000/nearest/v1/driving/60.356410,41.378631"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    restart: unless-stopped
+  backend:
+    image: khiva-taxi-dev-backend
+    build: ./backend
+    environment: &backend-environment
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Run scripts/start_dev.py first}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/start_dev.py first}
+      KHIVA_LOCAL_DEMO: "1"
+      KHIVA_ROUTING_PROVIDER: ${KHIVA_ROUTING_PROVIDER:-fixture}
+      KHIVA_OTP_DELIVERY_BACKEND: ${KHIVA_OTP_DELIVERY_BACKEND:-}
+      KHIVA_SMS_ENDPOINT: ${KHIVA_SMS_ENDPOINT:-}
+      KHIVA_SMS_BEARER: ${KHIVA_SMS_BEARER:-}
+      KHIVA_JWT_SIGNING_KEY: ${KHIVA_JWT_SIGNING_KEY:-}
+      KHIVA_ALLOW_DEMO_TOKENS: ${KHIVA_ALLOW_DEMO_TOKENS:-1}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./backend:/app
+    command: ["daphne", "-b", "0.0.0.0", "-p", "8000", "--websocket_timeout", "1800", "config.asgi:application"]
+  dispatch:
+    image: khiva-taxi-dev-backend
+    pull_policy: never
+    environment: *backend-environment
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    volumes:
+      - ./backend:/app
+    restart: on-failure
+    command: ["python", "manage.py", "dispatch_demo"]
+
+volumes:
+  booking-db:

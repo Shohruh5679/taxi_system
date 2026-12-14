@@ -1,0 +1,141 @@
+name: khiva-taxi-staging
+
+x-app: &app
+  image: khiva-taxi-staging-backend
+  build:
+    context: ./backend
+    args:
+      PYTHON_IMAGE: python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+  user: "10001:10001"
+  environment:
+    DJANGO_SETTINGS_MODULE: config.staging
+    DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env.staging}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.staging}
+    KHIVA_JWT_SIGNING_KEY: ${KHIVA_JWT_SIGNING_KEY:?Set KHIVA_JWT_SIGNING_KEY in .env.staging}
+    KHIVA_STAGING_HOST: ${KHIVA_STAGING_HOST:?Set KHIVA_STAGING_HOST in .env.staging}
+    KHIVA_PROXY_IP: ${KHIVA_PROXY_IP:-172.30.64.2}
+    KHIVA_ROUTING_PROVIDER: osrm
+    KHIVA_SMS_PROVIDER: ${KHIVA_SMS_PROVIDER:-gateway}
+    KHIVA_SMS_ENDPOINT: ${KHIVA_SMS_ENDPOINT:-}
+    KHIVA_SMS_BEARER: ${KHIVA_SMS_BEARER:-}
+    KHIVA_ESKIZ_EMAIL: ${KHIVA_ESKIZ_EMAIL:-}
+    KHIVA_ESKIZ_PASSWORD: ${KHIVA_ESKIZ_PASSWORD:-}
+    KHIVA_ESKIZ_SENDER: ${KHIVA_ESKIZ_SENDER:-}
+    KHIVA_ESKIZ_OTP_TEMPLATE: ${KHIVA_ESKIZ_OTP_TEMPLATE:-}
+    KHIVA_OTP_ALLOWED_PHONES: ${KHIVA_OTP_ALLOWED_PHONES:?Set KHIVA_OTP_ALLOWED_PHONES in .env.staging}
+  networks: [edge, services]
+
+services:
+  db:
+    image: postgis/postgis:17-3.5@sha256:01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6
+    environment:
+      POSTGRES_DB: khiva
+      POSTGRES_USER: khiva
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.staging}
+    volumes:
+      - staging-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "khiva", "-d", "khiva"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks: [services]
+    restart: unless-stopped
+  redis:
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+    networks: [services]
+    restart: unless-stopped
+  router:
+    image: ghcr.io/project-osrm/osrm-backend:v6.0.0@sha256:729461bcc9ae9e6aafa92c0f93db9b060a32e85d5e72092c01ae4a4a9f1eb564
+    command: ["osrm-routed", "--algorithm", "mld", "--threads", "2", "/data/khiva.osrm"]
+    volumes:
+      - type: bind
+        source: ./.routing/khiva-261120-osrm-6.0.0
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5000/nearest/v1/driving/60.356410,41.378631"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    networks: [services]
+    restart: unless-stopped
+  migrate:
+    <<: *app
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "manage.py", "migrate", "--noinput"]
+  backend:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      router:
+        condition: service_healthy
+    command: ["daphne", "-v", "0", "-b", "0.0.0.0", "-p", "8000", "--websocket_timeout", "1800", "config.asgi:application"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  dispatch:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    command: ["python", "manage.py", "dispatch_demo"]
+    restart: unless-stopped
+  proxy:
+    image: nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    environment:
+      KHIVA_STAGING_HOST: ${KHIVA_STAGING_HOST:?Set KHIVA_STAGING_HOST in .env.staging}
+      NGINX_ENVSUBST_FILTER: ^KHIVA_STAGING_HOST$
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${KHIVA_BIND_ADDRESS:-127.0.0.1}:${KHIVA_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./infra/nginx/staging.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - type: bind
+        source: ${KHIVA_TLS_CERT_FILE:?Set KHIVA_TLS_CERT_FILE in .env.staging}
+        target: /etc/nginx/tls/cert.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${KHIVA_TLS_KEY_FILE:?Set KHIVA_TLS_KEY_FILE in .env.staging}
+        target: /etc/nginx/tls/key.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      edge:
+        ipv4_address: ${KHIVA_PROXY_IP:-172.30.64.2}
+    restart: unless-stopped
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: ${KHIVA_PROXY_SUBNET:-172.30.64.0/24}
+          ip_range: ${KHIVA_PROXY_POOL:-172.30.64.128/25}
+  services:
+    internal: true
+
+volumes:
+  staging-db:

@@ -1,0 +1,30 @@
+# Local environment and credentials
+.env*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+key.properties
+local.properties
+*credentials*.json
+*service-account*.json
+
+# Local data and generated files
+.staging/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.vscode/
+*.log
+*.sqlite3
+*.db
+*.bak
+mobile/.local-booking.json
+mobile/android/.kotlin/
+.routing/
